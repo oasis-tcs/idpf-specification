@@ -2305,6 +2305,26 @@ SW uses this bit to identify newly written completions by Device versus
 ones which have already been processed by SW. The bit polarity is
 flipped every ring wraparound.
 
+### Low Latency TX Queues
+
+A TX queue can be configured for low latency operation. This option is
+supported only when the VIRTCHNL2_CAP_TXQ_LOW_LATENCY capability is
+negotiated.
+
+- The driver requests VIRTCHNL2_CAP_TXQ_LOW_LATENCY in other_caps of
+  VIRTCHNL2_OP_GET_CAPS. The Device returns the bit set only if the
+  function is provisioned for low latency TX queues.
+- Provisioning is per function, not per vport. The Device keeps the
+  provisioning state of each function.
+- To request a low latency TX queue, the driver sets
+  VIRTCHNL2_TXQ_LOW_LATENCY = BIT(2) in qflags of struct
+  virtchnl2_txq_info in VIRTCHNL2_OP_CONFIG_TX_QUEUES. The driver must
+  not set this flag if the capability was not negotiated.
+- On VIRTCHNL2_OP_CONFIG_TX_QUEUES with VIRTCHNL2_TXQ_LOW_LATENCY set,
+  the Device checks that the capability was negotiated and that the
+  function is provisioned. If both checks pass, the Device configures
+  the TX queue context for low latency. Otherwise the request fails.
+
 ### TX Descriptor Formats
 
 The text below describes the TX read descriptor formats and TX write
@@ -4465,6 +4485,7 @@ VIRTCHNL2_CAP_TX_LARGE_COMPLQ = BIT_ULL(24),<br />
 VIRTCHNL2_CAP_TXQ_TC = BIT_ULL(25),<br />
 VIRTCHNL2_CAP_CRYPTO = BIT_ULL(26),<br />
 VIRTCHNL2_CAP_MBX_SW_CRC32 = BIT_ULL(27),<br />
+VIRTCHNL2_CAP_TXQ_LOW_LATENCY = BIT_ULL(28),<br />
 /* This must be the last capability */,<br />
 <p>VIRTCHNL2_CAP_OEM = BIT(63)</p></th>
 <th></th>
@@ -8352,6 +8373,7 @@ VIRTCHNL2_CAP_TX_LARGE_COMPLQ = BIT_ULL(24)<br />
 VIRTCHNL2_CAP_TXQ_TC = BIT_ULL(25)<br />
 VIRTCHNL2_CAP_CRYPTO = BIT_ULL(26)<br />
 VIRTCHNL2_CAP_MBX_SW_CRC32 = BIT_ULL(27)<br />
+VIRTCHNL2_CAP_TXQ_LOW_LATENCY = BIT_ULL(28)<br />
 /* This must be the last capability */<br />
 <p>VIRTCHNL2_CAP_OEM = BIT(63)</p></th>
 </tr>
@@ -8765,9 +8787,13 @@ enum virtchnl2_txq_sched_mode {
  *				     completion for a packet sent on exception
  *				     path and only relevant in flow scheduling
  *				     mode.
+ * @VIRTCHNL2_TXQ_LOW_LATENCY: Configure the queue for low latency operation.
+ *			       Valid only if VIRTCHNL2_CAP_TXQ_LOW_LATENCY
+ *			       is negotiated.
  */
 enum virtchnl2_txq_flags {
 	VIRTCHNL2_TXQ_ENABLE_MISS_COMPL		= BIT(0),
+	VIRTCHNL2_TXQ_LOW_LATENCY		= BIT(2),
 };
 
 /**
