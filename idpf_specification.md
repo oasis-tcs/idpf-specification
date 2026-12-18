@@ -4227,6 +4227,14 @@ handles this in various scenarios.</th>
 <th></th>
 </tr>
 <tr class="header">
+<th>556</th>
+<th>VIRTCHNL2_OP_GET_MODULE_EEPROM</th>
+<th>Yes</th>
+<th>Get transceiver module EEPROM information (ethtool -m) for a given vport, I2C address, page, bank, offset and length. CP maps vport to physical port, validates parameters and decides access policy.</th>
+<th>All Functions Drivers</th>
+<th>Shall be sent only if VIRTCHNL2_OP_CREATE_VPORT is successful.</th>
+</tr>
+<tr class="odd">
 <th>&gt;5000</th>
 <th>VIRTCHNL_OP_OEM_1</th>
 <th></th>
@@ -6540,6 +6548,92 @@ This flow typically is in conjunction with Tx timestamping flows but from the dr
 5. Device Control may also have separate thread and a mailbox to handle just the PTP requests to avoid similar jitters on the other side.
 6. Note: This is a write request and does not require a response from the control plane.
 
+## Module EEPROM
+
+| Term | Definition |
+|---|---|
+| **Cage** | The physical port on the NIC where a module plugs in. |
+| **QSFP28 / QSFP-DD / OSFP** | Module form factors (4-lane 100G; 8-lane 200/400G and up). |
+| **DAC / AOC** | Passive copper cable / active optical cable. |
+| **Module EEPROM** | The module's management memory, read over I2C. |
+| **Page / bank** | 128-byte windows into that memory; a bank selects among copies for modules with more than 8 lanes. |
+| **DOM (digital optical monitoring)** | Live temperature, voltage, laser bias current, Tx and Rx optical power. |
+| **SFF-8636 / CMIS / SFF-8472** | Standards that define the memory layout for QSFP, QSFP-DD/OSFP, and SFP. |
+### Device Interface
+The driver uses this interface to read pluggable transceiver module management memory (EEPROM) pages through the CP. The EEPROM holds three kinds of data:
+
+1. **Identity (Static Information)**
+   - Module type and connector interface
+   - Vendor name, part number, and serial number
+   - Date code and supported signaling speeds
+   - Physical cable length
+
+2. **Live Monitors (Dynamic DOM Telemetry)**
+   - Ambient temperature and transceiver supply voltage
+   - Per-lane laser bias current, transmit (Tx) power, and receive (Rx) power
+   *Note: These real-time diagnostics update continuously.*
+
+3. **Thresholds and Flags (Alarms and Warnings)**
+   - Vendor-set high/low alarm and warning limits for each live monitor
+   - Latched status flags indicating events such as loss of signal (LOS) or high temperature threshold crossings
+
+It supports standards such as SFF-8636, CMIS, and SFF-8472. The driver issues read-only requests over the virtchannel Mailbox interface to retrieve raw EEPROM byte ranges from the CP, which owns physical access to the transceiver cage. Each request specifies the target `vport_id`, `i2c_address`, `page`, `bank`, `offset`, and `length` (up to 128 bytes, without crossing a 128-byte page boundary). The CP returns the raw EEPROM bytes in a fixed 128-byte payload, zero-padding any unused trailing bytes when `length` is less than 128. Interpretation and decoding of module memory layouts are performed by Host OS or userspace tooling.
+
+### Capability and Data Structures
+```C
+enum virtchnl2_op {
+...
+	VIRTCHNL2_OP_GET_MODULE_EEPROM			= 556,
+...
+};
+
+/**
+ * struct virtchnl2_module_eeprom_request - Module EEPROM read request
+ * @vport_id: Vport identifier (CP maps vport -> physical port -> cage)
+ * @offset: Byte offset (0-255 for page 0; 128-255 for upper pages)
+ * @length: Number of bytes (1-128, must not cross a 128-byte boundary)
+ * @i2c_address: Module I2C address (e.g. 0x50)
+ * @page: Page number
+ * @bank: Bank number
+ * @pad: Reserved for alignment
+ *
+ * Associated with VIRTCHNL2_OP_GET_MODULE_EEPROM.
+ */
+struct virtchnl2_module_eeprom_request {
+	__le32 vport_id;
+	__le16 offset;
+	__le16 length;
+	u8 i2c_address;
+	u8 page;
+	u8 bank;
+	u8 pad[5];
+};
+VIRTCHNL2_CHECK_STRUCT_LEN(16, virtchnl2_module_eeprom_request);
+
+/**
+ * struct virtchnl2_module_eeprom_response - Module EEPROM read response
+ * @data: Raw bytes data returned
+ */
+struct virtchnl2_module_eeprom_response {
+	u8 data[128];
+};
+VIRTCHNL2_CHECK_STRUCT_LEN(128, virtchnl2_module_eeprom_response);
+```
+
+### Configuration
+
+Module EEPROM read does not require a dedicated capability negotiation bit or upfront configuration step. Once the vPort is created via `VIRTCHNL2_OP_CREATE_VPORT`, the driver can issue `VIRTCHNL2_OP_GET_MODULE_EEPROM` requests on demand.
+
+### Device and Control Plane Behavioral Model
+
+The CP mediates all access to the physical transceiver module EEPROM so that drivers do not interact directly with the hardware I2C bus. On receiving `VIRTCHNL2_OP_GET_MODULE_EEPROM`, the CP validates the request, resolves `vport_id` to the corresponding physical port and module cage, reads `length` bytes from the specified `(i2c_address, bank, page, offset)`, and populates `data[0 .. length - 1]` in the 128-byte `virtchnl2_module_eeprom_response` buffer (zero-filling any unused trailing bytes).
+
+The CP must enforce the following validation and error-handling behavior:
+
+- **Unsupported feature / policy denial**: Return `VIRTCHNL_STATUS_ERR_NOT_SUPPORTED` if the opcode is unsupported or the requesting PF/VF is not permitted to access module EEPROM data. The driver translate this into `-EOPNOTSUPP` to userspace.
+- **Invalid parameters**: Return `VIRTCHNL_STATUS_ERR_PARAM` if `length` is 0 or greater than 128, if `[offset, offset + length)` crosses a 128-byte boundary, if `offset` is out of range (`0–255` for page 0, `128–255` for upper pages), or if `i2c_address`/`page`/`bank` is invalid. The driver translates this status to `-EINVAL`.
+- **Hardware / transceiver errors**: If the module is not present, not ready, or the underlying I2C transaction fails, the CP fails the request with an error status and the driver reports an I/O error (`-EIO`) to userspace.
+
 # Additional Offloads and Capabilities
 
 These offloads are just like standard offloads but not enabled by the
@@ -8529,6 +8623,7 @@ enum virtchnl2_op {
 	VIRTCHNL2_OP_FLOW_RULE_DEL			            = 553,
 	VIRTCHNL2_OP_FLOW_RULE_IDS_GET			        = 554,
 	VIRTCHNL2_OP_FLOW_RULE_BY_IDS_DEL		        = 555,
+	VIRTCHNL2_OP_GET_MODULE_EEPROM					= 556,
 
 #ifndef EXTERNAL_RELEASE
 	VIRTCHNL2_OP_GET_OEM_CAPS		                = 4999,
@@ -10872,6 +10967,40 @@ struct virtchnl2_flow_rule_check {
 };
 
 VIRTCHNL2_CHECK_STRUCT_LEN(676, virtchnl2_flow_rule_check);
+
+/**
+ * struct virtchnl2_module_eeprom_request - Module EEPROM read request
+ * @vport_id: Vport identifier (CP maps vport -> physical port -> cage)
+ * @offset: Byte offset (0-255 for page 0; 128-255 for upper pages)
+ * @length: Number of bytes (1-128, must not cross a 128-byte boundary)
+ * @i2c_address: Module I2C address (e.g. 0x50)
+ * @page: Page number
+ * @bank: Bank number
+ * @pad: Reserved for alignment
+ *
+ * Associated with VIRTCHNL2_OP_GET_MODULE_EEPROM.
+ */
+struct virtchnl2_module_eeprom_request {
+	__le32 vport_id;
+	__le16 offset;
+	__le16 length;
+	u8 i2c_address;
+	u8 page;
+	u8 bank;
+	u8 pad[5];
+};
+
+VIRTCHNL2_CHECK_STRUCT_LEN(16, virtchnl2_module_eeprom_request);
+
+/**
+ * struct virtchnl2_module_eeprom_response - Module EEPROM read response
+ * @data: Raw bytes data returned
+ */
+struct virtchnl2_module_eeprom_response {
+	u8 data[128];
+};
+
+VIRTCHNL2_CHECK_STRUCT_LEN(128, virtchnl2_module_eeprom_response);
 static inline const char *virtchnl2_op_str(__le32 v_opcode)
 {
 #ifndef EXTERNAL_RELEASE
@@ -10989,6 +11118,8 @@ static inline const char *virtchnl2_op_str(__le32 v_opcode)
 		return "VIRTCHNL2_OP_FLOW_RULE_IDS_GET";
 	case VIRTCHNL2_OP_FLOW_RULE_CHECK:
 		return "VIRTCHNL2_OP_FLOW_RULE_CHECK";
+	case VIRTCHNL2_OP_GET_MODULE_EEPROM:
+		return "VIRTCHNL2_OP_GET_MODULE_EEPROM";
 	default:
 		return "Unsupported (update virtchnl2.h)";
 	}
@@ -11358,6 +11489,9 @@ virtchnl2_vc_validate_vf_msg(struct virtchnl2_version_info *ver, u32 v_opcode,
 		break;
 	case VIRTCHNL2_OP_FLOW_RULE_CHECK:
 		valid_len = sizeof(struct virtchnl2_flow_rule_check);
+		break;
+	case VIRTCHNL2_OP_GET_MODULE_EEPROM:
+		valid_len = sizeof(struct virtchnl2_module_eeprom_request);
 		break;
 	/* These are always errors coming from the VF */
 	case VIRTCHNL2_OP_EVENT:
